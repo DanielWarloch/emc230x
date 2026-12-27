@@ -23,6 +23,9 @@ pub enum Error {
 
     #[error("Failed to convert register value to specific type")]
     RegisterTypeConversion,
+
+    #[error("RPM or tachometer count out of range")]
+    InvalidRpmCalculation,
 }
 
 impl defmt::Format for Error {
@@ -33,6 +36,7 @@ impl defmt::Format for Error {
             Error::InvalidManufacturerId => defmt::write!(f, "InvalidManufacturerId"),
             Error::InvalidFan => defmt::write!(f, "InvalidFan"),
             Error::RegisterTypeConversion => defmt::write!(f, "RegisterTypeConversion"),
+            Error::InvalidRpmCalculation => defmt::write!(f, "InvalidRpmCalculation"),
         }
     }
 }

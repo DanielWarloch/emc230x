@@ -173,13 +173,15 @@ macro_rules! defmt_info_fan_register_sync {
 /// Manually hack rounding the value because [`core`] doesn't have `round`
 ///
 /// This is a terrible practice. Is there a better way to do this?
+///
+/// A value above the range becomes [`u8::MAX`].
 pub(crate) fn hacky_round(value: f64) -> u8 {
     // Interpret the value as a u8 first to get an integer value
     let raw = value as u8;
 
     // Reinterpret the integer value as a f64 and compare it to the original value
     if value - raw as f64 >= 0.5 {
-        raw + 1
+        raw.saturating_add(1)
     } else {
         raw
     }
@@ -188,16 +190,36 @@ pub(crate) fn hacky_round(value: f64) -> u8 {
 /// Manually hack rounding the value because [`core`] doesn't have `round`
 ///
 /// This is a terrible practice. Is there a better way to do this?
+///
+/// A value above the range becomes [`u16::MAX`].
 pub(crate) fn hacky_round_u16(value: f64) -> u16 {
-    // Interpret the value as a u8 first to get an integer value
+    // Interpret the value as a u16 first to get an integer value
     let raw = value as u16;
 
     // Reinterpret the integer value as a f64 and compare it to the original value
     if value - raw as f64 >= 0.5 {
-        raw + 1
+        raw.saturating_add(1)
     } else {
         raw
     }
+}
+
+/// Largest value of the 13-bit tachometer counter.
+const TACH_COUNT_MAX: u16 = 0x1FFF;
+
+/// Counts from here on have the high byte FFh.
+///
+/// As a target this turns the drive off (datasheet section 6.22). As a reading it is the
+/// power-on value and lies below the slowest fan of every RPM range.
+const TACH_COUNT_STOPPED: u16 = 0x1FE0;
+
+/// Join the two bytes of a tachometer register pair to the 13-bit count.
+fn tach_count(low: u8, high: u8) -> Result<u16, Error> {
+    // The device always answers 0 in the lowest three bits; a bus nobody drives reads FFh.
+    if low & 0x07 != 0 {
+        return Err(Error::RegisterTypeConversion);
+    }
+    Ok(u16::from_be_bytes([high, low]) >> 3)
 }
 
 /// An EMC2301, EMC2302, EMC2303 or EMC2305 fan controller on the I2C bus `I2C`.
@@ -317,7 +339,7 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     /// Get the number of poles for the selected fan (used in RPM calculations)
     pub fn fan_poles(&self, sel: FanSelect) -> Result<u8, Error> {
         self.valid_fan(sel)?;
-        Ok(self.poles[sel.0 as usize])
+        Ok(self.poles[sel.0 as usize - 1])
     }
 
     /// Set the number of poles for the selected fan (used in RPM calculations)
@@ -327,7 +349,7 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     /// happen as well.
     pub fn set_fan_poles(&mut self, sel: FanSelect, poles: u8) -> Result<(), Error> {
         self.valid_fan(sel)?;
-        self.poles[sel.0 as usize] = poles;
+        self.poles[sel.0 as usize - 1] = poles;
         Ok(())
     }
 
@@ -335,10 +357,6 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     fn tach_freq(&self) -> f64 {
         Self::TACH_FREQUENCY_HZ
     }
-
-    // async fn _mode(&mut self, _sel: FanSelect) -> impl Future<Output = Result<FanControl, Error>> {
-    //     async { todo!() }
-    // }
 
     /// Set the mode of the fan
     pub async fn set_mode(&mut self, sel: FanSelect, mode: FanControl) -> Result<(), Error> {
@@ -377,6 +395,8 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     }
 
     /// Set the duty cycle of the fan
+    ///
+    /// Values above 100 are full drive.
     pub async fn set_duty_cycle(
         &mut self,
         sel: FanSelect,
@@ -389,22 +409,37 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     }
 
     /// Fetch the current RPM of the fan
+    ///
+    /// A fan that is stopped, or too slow for the tachometer counter, is at 0 RPM.
     pub async fn rpm(&mut self, sel: FanSelect) -> Result<FanRpm, Error> {
         self.valid_fan(sel)?;
-        let raw_low = self.tach_reading_low_byte(sel).await?;
+        // The high byte has to be read first: this latches the low byte that belongs to it
+        // (datasheet section 6.1, "Data Read Interlock").
         let raw_high = self.tach_reading_high_byte(sel).await?;
+        let raw_low = self.tach_reading_low_byte(sel).await?;
 
-        let raw = u16::from_le_bytes([raw_low.into(), raw_high.into()]) >> 3;
-        let rpm = self.calc_raw_rpm(sel, raw).await?;
-
-        Ok(rpm)
+        self.count_to_rpm(sel, tach_count(raw_low.into(), raw_high.into())?)
+            .await
     }
 
     /// Set the target RPM of the fan
+    ///
+    /// 0 RPM turns the drive off. A speed that is too low for the tachometer counter (below
+    /// 482 RPM for a 2-pole fan in the 500 RPM range) is refused with
+    /// [`Error::InvalidRpmCalculation`]. The device itself ignores a target whose count is above
+    /// the valid tach count, which is about 502 RPM at power-on (datasheet section 4.4.2).
     pub async fn set_rpm(&mut self, sel: FanSelect, rpm: FanRpm) -> Result<(), Error> {
         self.valid_fan(sel)?;
 
-        let raw = self.calc_raw_rpm(sel, rpm).await?;
+        let raw = if rpm == 0 {
+            TACH_COUNT_MAX
+        } else {
+            let raw = self.calc_raw_rpm(sel, rpm).await?;
+            if raw >= TACH_COUNT_STOPPED {
+                return Err(Error::InvalidRpmCalculation);
+            }
+            raw
+        };
         let count = (raw << 3).to_le_bytes();
 
         self.set_tach_target_low_byte(sel, count[0].into()).await?;
@@ -435,6 +470,14 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
         Ok(())
     }
 
+    /// Calculate the RPM of a tachometer count.
+    async fn count_to_rpm(&mut self, sel: FanSelect, count: u16) -> Result<FanRpm, Error> {
+        if count >= TACH_COUNT_STOPPED {
+            return Ok(0);
+        }
+        self.calc_raw_rpm(sel, count).await
+    }
+
     /// Calculate either the RPM or raw value of the RPM based on the input value.
     async fn calc_raw_rpm(&mut self, sel: FanSelect, value: u16) -> Result<u16, Error> {
         let cfg = self.fan_configuration1(sel).await?;
@@ -445,7 +488,12 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
         let f_tach = self.tach_freq();
 
         let value = ((1.0 / poles) * (n - 1.0)) / (value as f64 * (1.0 / m)) * f_tach * 60.0;
-        Ok(hacky_round_u16(value))
+        // Also refuses infinity and NaN, which a value or a pole count of 0 leads to
+        if value > 0.0 && value <= f64::from(u16::MAX) {
+            Ok(hacky_round_u16(value))
+        } else {
+            Err(Error::InvalidRpmCalculation)
+        }
     }
 
     /// Write a value to a register on the device
@@ -649,20 +697,19 @@ mod tests {
 
             self.transactions.push(I2cTransaction::write_read(
                 self.address,
+                vec![TachReadingHigh::fan_address(select).expect("Could not set fan address")],
+                vec![count.raw_high()],
+            ));
+
+            self.transactions.push(I2cTransaction::write_read(
+                self.address,
                 vec![TachReadingLow::fan_address(select).expect("Could not set fan address")],
                 vec![count.raw_low()],
             ));
 
             self.transactions.push(I2cTransaction::write_read(
                 self.address,
-                vec![TachReadingHigh::fan_address(select).expect("Could not set fan address")],
-                vec![count.raw_high()],
-            ));
-
-            self.transactions.push(I2cTransaction::write_read(
-                EMC2301_I2C_ADDR,
-                vec![FanConfiguration1::fan_address(FanSelect(1))
-                    .expect("Could not set fan address")],
+                vec![FanConfiguration1::fan_address(select).expect("Could not set fan address")],
                 vec![default_cfg.into()],
             ));
         }
@@ -772,5 +819,151 @@ mod tests {
 
         let mut i2c = dev.release();
         i2c.done();
+    }
+}
+
+#[cfg(all(test, feature = "sync"))]
+mod blocking_tests {
+    use super::*;
+    use embedded_hal_mock::eh1::i2c::{Mock, Transaction};
+    use std::{vec, vec::Vec};
+
+    const ADDR: u8 = EMC2301_I2C_ADDR;
+    /// Fan configuration 1 as `new` leaves it: 500 RPM range, 5 edges.
+    const CONFIG: u8 = 0x0B;
+
+    fn read(reg: u8, value: u8) -> Transaction {
+        Transaction::write_read(ADDR, vec![reg], vec![value])
+    }
+
+    fn write(reg: u8, value: u8) -> Transaction {
+        Transaction::write(ADDR, vec![reg, value])
+    }
+
+    /// Run `f` against an opened device whose bus then expects exactly `traffic`.
+    #[track_caller]
+    fn with_device<R>(
+        pid: ProductId,
+        traffic: &[Transaction],
+        f: impl FnOnce(&mut Emc230x<Mock>) -> R,
+    ) -> R {
+        let fans = pid.num_fans();
+        let mut all = vec![read(0xFE, 0x5D), read(0xFD, pid.into())];
+        all.push(write(0x2B, ((1u16 << fans) - 1) as u8));
+        for fan in 1..=fans {
+            let reg = FanConfiguration1::fan_address(FanSelect(fan)).unwrap();
+            all.extend([read(reg, 0x2B), write(reg, CONFIG)]);
+        }
+        all.extend_from_slice(traffic);
+        let mut dev = Emc230x::new(Mock::new(&all), ADDR).unwrap();
+        let result = f(&mut dev);
+        dev.release().done();
+        result
+    }
+
+    /// The bus traffic of one tachometer reading of fan 1.
+    ///
+    /// The high byte comes first: reading it latches the low byte that belongs to it
+    /// (datasheet section 6.1, "Data Read Interlock").
+    fn tach(count: u16) -> Vec<Transaction> {
+        let [high, low] = (count << 3).to_be_bytes();
+        vec![read(0x3E, high), read(0x3F, low)]
+    }
+
+    #[test]
+    fn rpm_reads_the_high_byte_first() {
+        // Datasheet section 4.3: a 2-pole fan at 3000 RPM counts about 1310.
+        let mut traffic = tach(1310);
+        traffic.push(read(0x32, CONFIG));
+        let rpm = with_device(ProductId::Emc2301, &traffic, |dev| dev.rpm(FanSelect(1)).unwrap());
+        assert_eq!(rpm, 3002);
+    }
+
+    #[test]
+    fn a_fan_that_does_not_turn_is_at_0_rpm() {
+        // Power-on value of the reading registers and end of the 13-bit count.
+        let rpm =
+            with_device(ProductId::Emc2301, &tach(0x1FFF), |dev| dev.rpm(FanSelect(1)).unwrap());
+        assert_eq!(rpm, 0);
+    }
+
+    #[test]
+    fn a_word_that_is_no_tach_reading_is_an_error() {
+        // Nobody drives the bus: bits 2:0 of the low byte always read 0 on the device.
+        let undriven = [read(0x3E, 0xFF), read(0x3F, 0xFF)];
+        assert!(with_device(ProductId::Emc2301, &undriven, |dev| dev.rpm(FanSelect(1))).is_err());
+        // The bus is held low.
+        let mut low = tach(0);
+        low.push(read(0x32, CONFIG));
+        assert!(with_device(ProductId::Emc2301, &low, |dev| dev.rpm(FanSelect(1))).is_err());
+    }
+
+    #[test]
+    fn a_duty_cycle_above_100_percent_is_full_drive() {
+        for duty in [100, 101, 150, 255] {
+            with_device(
+                ProductId::Emc2301,
+                &[
+                    read(0x32, CONFIG),
+                    write(0x32, CONFIG),
+                    write(0x30, 0xFF),
+                    write(0x38, 0xFF),
+                ],
+                |dev| {
+                    dev.set_mode(FanSelect(1), FanControl::DutyCycle(duty))
+                        .unwrap();
+                    dev.set_min_duty(FanSelect(1), duty).unwrap();
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn every_duty_cycle_reads_back_as_written() {
+        for duty in 0..=100 {
+            assert_eq!(FanDriveSetting::from_duty_cycle(duty).duty_cycle(), duty);
+        }
+    }
+
+    #[test]
+    fn a_target_of_0_rpm_stops_the_drive() {
+        // Datasheet section 6.22: a target of FFh sets the drive to 0 %.
+        with_device(ProductId::Emc2301, &[write(0x3C, 0xF8), write(0x3D, 0xFF)], |dev| {
+            dev.set_rpm(FanSelect(1), 0).unwrap()
+        });
+    }
+
+    #[test]
+    fn a_target_the_counter_cannot_hold_is_refused() {
+        for rpm in [1, 100, 400, 481] {
+            with_device(ProductId::Emc2301, &[read(0x32, CONFIG)], |dev| {
+                assert!(dev.set_rpm(FanSelect(1), rpm).is_err(), "{rpm} RPM")
+            });
+        }
+    }
+
+    #[test]
+    fn a_target_is_written_low_byte_first() {
+        // 3000 RPM = 1311 counts; the device applies it with the high byte.
+        let [high, low] = (1311u16 << 3).to_be_bytes();
+        with_device(
+            ProductId::Emc2301,
+            &[read(0x32, CONFIG), write(0x3C, low), write(0x3D, high)],
+            |dev| dev.set_rpm(FanSelect(1), 3000).unwrap(),
+        );
+    }
+
+    #[test]
+    fn every_fan_has_its_own_pole_count() {
+        with_device(ProductId::Emc2305, &[], |dev| {
+            for fan in 1..=5 {
+                dev.set_fan_poles(FanSelect(fan), fan).unwrap();
+            }
+            for fan in 1..=5 {
+                assert_eq!(dev.fan_poles(FanSelect(fan)).unwrap(), fan);
+            }
+            assert!(dev.set_fan_poles(FanSelect(6), 2).is_err());
+            assert!(dev.set_fan_poles(FanSelect(0), 2).is_err());
+        });
     }
 }
