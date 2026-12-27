@@ -358,6 +358,25 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
         Self::TACH_FREQUENCY_HZ
     }
 
+    /// Fetch the mode of the fan and the setting the device holds for it
+    ///
+    /// In RPM mode this is the target and not the measured speed, see [`Self::rpm`].
+    pub async fn mode(&mut self, sel: FanSelect) -> Result<FanControl, Error> {
+        self.valid_fan(sel)?;
+        let config = self.fan_configuration1(sel).await?;
+
+        if config.enagx() {
+            let low = self.tach_target_low_byte(sel).await?;
+            let high = self.tach_target_high_byte(sel).await?;
+            let rpm = self
+                .count_to_rpm(sel, tach_count(low.into(), high.into())?)
+                .await?;
+            Ok(FanControl::Rpm(rpm))
+        } else {
+            Ok(FanControl::DutyCycle(self.duty_cycle(sel).await?))
+        }
+    }
+
     /// Set the mode of the fan
     pub async fn set_mode(&mut self, sel: FanSelect, mode: FanControl) -> Result<(), Error> {
         self.valid_fan(sel)?;
@@ -940,6 +959,33 @@ mod blocking_tests {
                 assert!(dev.set_rpm(FanSelect(1), rpm).is_err(), "{rpm} RPM")
             });
         }
+    }
+
+    #[test]
+    fn the_mode_reads_back() {
+        with_device(ProductId::Emc2301, &[read(0x32, CONFIG), read(0x30, 0xBF)], |dev| {
+            assert!(matches!(dev.mode(FanSelect(1)), Ok(FanControl::DutyCycle(75))))
+        });
+
+        // ENAG is bit 7 of the fan configuration 1
+        let rpm = CONFIG | 0x80;
+        let [high, low] = (1311u16 << 3).to_be_bytes();
+        with_device(
+            ProductId::Emc2301,
+            &[
+                read(0x32, rpm),
+                read(0x3C, low),
+                read(0x3D, high),
+                read(0x32, rpm),
+            ],
+            |dev| assert!(matches!(dev.mode(FanSelect(1)), Ok(FanControl::Rpm(2999)))),
+        );
+
+        with_device(
+            ProductId::Emc2301,
+            &[read(0x32, rpm), read(0x3C, 0xF8), read(0x3D, 0xFF)],
+            |dev| assert!(matches!(dev.mode(FanSelect(1)), Ok(FanControl::Rpm(0)))),
+        );
     }
 
     #[test]
