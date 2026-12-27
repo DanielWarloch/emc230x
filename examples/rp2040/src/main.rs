@@ -8,7 +8,7 @@ use embassy_rp::{
     peripherals::I2C0,
 };
 use embassy_time::Timer;
-use emc230x::{Emc230x, EMC2301_I2C_ADDR};
+use emc230x::{AsyncEmc230x as Emc230x, EMC2301_I2C_ADDR};
 use fans::FanSelect;
 use {defmt_rtt as _, panic_probe as _};
 

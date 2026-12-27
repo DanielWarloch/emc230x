@@ -19,14 +19,25 @@ jobs:
     - name: Format Check
       run: cargo fmt --all -- --check
     - name: Clippy
-      run: cargo clippy --all-targets --all-features -- -D warnings
+      run: |
+        for features in sync async sync,async sync,async,std,alloc,log; do
+          cargo clippy --all-targets --features "$features" -- -D warnings
+        done
     - name: Install targets
       run: rustup target add thumbv7em-none-eabihf && rustup target add thumbv6m-none-eabi
     - name: Test
-      run: cargo test
+      run: |
+        cargo test --features sync
+        cargo test --features sync,async
+    - name: Documentation
+      run: cargo doc --no-deps --features sync,async
+      env:
+        RUSTDOCFLAGS: -D warnings
     - name: Build (x86_64)
-      run: cargo build --verbose
+      run: cargo build --features sync,async --verbose
     - name: Build (thumbv7em-none-eabihf)
-      run: cargo build --target thumbv7em-none-eabihf --verbose
+      run: cargo build --features sync,async --target thumbv7em-none-eabihf --verbose
     - name: Build (thumbv6m-none-eabi)
-      run: cargo build --target thumbv6m-none-eabi --verbose
+      run: cargo build --features sync,async --target thumbv6m-none-eabi --verbose
+    - name: Check the example
+      run: cargo check -p rp2040 --target thumbv6m-none-eabi

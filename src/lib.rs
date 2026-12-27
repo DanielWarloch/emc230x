@@ -28,10 +28,7 @@ use embedded_hal_async::i2c::ErrorType as AsyncErrorType;
 #[cfg(feature = "async")]
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
-use core::{
-    fmt::{self, Debug, Formatter},
-    future::Future,
-};
+use core::fmt::{self, Debug, Formatter};
 pub use fans::{FanControl, FanDutyCycle, FanRpm, FanSelect};
 
 pub use error::Error;
@@ -98,7 +95,7 @@ macro_rules! fan_register {
 
 #[cfg(feature = "sync")]
 /// Fetch a read-only register from the device
-macro_rules! register_ro {
+macro_rules! register_ro_sync {
     ($get:ident, $return_type:ty) => {
         pub fn $get(&mut self) -> Result<$return_type, Error> {
             self.read_register::<$return_type>(<$return_type>::ADDRESS)
@@ -108,7 +105,7 @@ macro_rules! register_ro {
 
 #[cfg(feature = "sync")]
 /// Fetch and set a register from the device which applies to all fans
-macro_rules! register {
+macro_rules! register_sync {
     ($get:ident, $set:ident, $return_type:ty) => {
         pub fn $get(&mut self) -> Result<$return_type, Error> {
             self.read_register::<$return_type>(<$return_type>::ADDRESS)
@@ -123,7 +120,7 @@ macro_rules! register {
 
 #[cfg(feature = "sync")]
 /// Fetch and set a register from the device which applies to a specific fan
-macro_rules! fan_register {
+macro_rules! fan_register_sync {
     ($get:ident, $set:ident, $reg_type:ty) => {
         pub fn $get(&mut self, sel: FanSelect) -> Result<$reg_type, Error> {
             self.valid_fan(sel)?;
@@ -138,6 +135,38 @@ macro_rules! fan_register {
             self.write_register(reg, value.into())?;
             Ok(())
         }
+    };
+}
+
+#[cfg(feature = "async")]
+macro_rules! defmt_info_register {
+    ($dev:expr, $reg:tt) => {
+        let value = $dev.$reg().await?;
+        defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
+    };
+}
+
+#[cfg(feature = "async")]
+macro_rules! defmt_info_fan_register {
+    ($dev:expr, $reg:tt, $fan:expr) => {
+        let value = $dev.$reg(FanSelect($fan)).await?;
+        defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
+    };
+}
+
+#[cfg(feature = "sync")]
+macro_rules! defmt_info_register_sync {
+    ($dev:expr, $reg:tt) => {
+        let value = $dev.$reg()?;
+        defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
+    };
+}
+
+#[cfg(feature = "sync")]
+macro_rules! defmt_info_fan_register_sync {
+    ($dev:expr, $reg:tt, $fan:expr) => {
+        let value = $dev.$reg(FanSelect($fan))?;
+        defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
     };
 }
 
@@ -171,10 +200,7 @@ pub(crate) fn hacky_round_u16(value: f64) -> u16 {
     }
 }
 
-/// An TMP468 sensor on the I2C bus `I`.
-///
-/// The address of the sensor will be `DEFAULT_ADDRESS` from this package,
-/// unless there is some kind of special address translating hardware in use.
+/// An EMC2301, EMC2302, EMC2303 or EMC2305 fan controller on the I2C bus `I2C`.
 #[maybe_async_cfg::maybe(
     sync(feature = "sync", self = "Emc230x"),
     async(feature = "async", keep_self)
@@ -213,7 +239,15 @@ impl<I2C> Debug for AsyncEmc230x<I2C> {
     sync(
         feature = "sync",
         self = "Emc230x",
-        idents(AsyncI2c(sync = "I2c"), AsyncErrorType(sync = "ErrorType"))
+        idents(
+            AsyncI2c(sync = "I2c"),
+            AsyncErrorType(sync = "ErrorType"),
+            register_ro(sync = "register_ro_sync"),
+            register(sync = "register_sync"),
+            fan_register(sync = "fan_register_sync"),
+            defmt_info_register(sync = "defmt_info_register_sync"),
+            defmt_info_fan_register(sync = "defmt_info_fan_register_sync"),
+        )
     ),
     async(feature = "async", keep_self)
 )]
@@ -492,37 +526,6 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
 
     /// Dump all the info and registers from the EMC230x Device
     pub async fn dump_info(&mut self) -> Result<(), Error> {
-        #[cfg(feature = "async")]
-        macro_rules! defmt_info_register {
-            ($dev:expr, $reg:tt) => {
-                let value = $dev.$reg().await?;
-                defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
-            };
-        }
-
-        #[cfg(feature = "async")]
-        macro_rules! defmt_info_fan_register {
-            ($dev:expr, $reg:tt, $fan:expr) => {
-                let value = $dev.$reg(FanSelect($fan)).await?;
-                defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
-            };
-        }
-        #[cfg(feature = "sync")]
-        macro_rules! defmt_info_register {
-            ($dev:expr, $reg:tt) => {
-                let value = $dev.$reg()?;
-                defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
-            };
-        }
-
-        #[cfg(feature = "sync")]
-        macro_rules! defmt_info_fan_register {
-            ($dev:expr, $reg:tt, $fan:expr) => {
-                let value = $dev.$reg(FanSelect($fan))?;
-                defmt::info!("{}: {:#04x}", stringify!($reg), u8::from(value));
-            };
-        }
-
         let count = self.count();
 
         defmt::info!("Address: {:#04x}", self.address());
@@ -566,9 +569,10 @@ impl<I2C: AsyncI2c + AsyncErrorType> AsyncEmc230x<I2C> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "async"))]
 mod tests {
     use super::*;
+    use crate::AsyncEmc230x as Emc230x;
     use embedded_hal_mock::eh1::i2c::{Mock as I2cMock, Transaction as I2cTransaction};
     use std::{vec, vec::Vec};
 
@@ -674,7 +678,7 @@ mod tests {
             Emc230xExpectationBuilder::new(EMC2301_I2C_ADDR, ProductId::Emc2301).build();
 
         let i2c = I2cMock::new(&expectations);
-        let dev = crate::Emc230x::new(i2c, EMC2301_I2C_ADDR)
+        let dev = Emc230x::new(i2c, EMC2301_I2C_ADDR)
             .await
             .expect("Could not create device");
 
@@ -695,7 +699,7 @@ mod tests {
         let expectations = expectations.build();
 
         let i2c = I2cMock::new(&expectations);
-        let mut dev = crate::Emc230x::new(i2c, EMC2301_I2C_ADDR)
+        let mut dev = Emc230x::new(i2c, EMC2301_I2C_ADDR)
             .await
             .expect("Could not create device");
 
@@ -723,7 +727,7 @@ mod tests {
         let expectations = expectations.build();
 
         let i2c = I2cMock::new(&expectations);
-        let mut dev = crate::Emc230x::new(i2c, EMC2301_I2C_ADDR)
+        let mut dev = Emc230x::new(i2c, EMC2301_I2C_ADDR)
             .await
             .expect("Could not create device");
 
